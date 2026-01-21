@@ -1,0 +1,153 @@
+Database Schema — Source of Truth
+================================
+
+Overview
+--------
+- Purpose: This document is the single source of truth for the application database schema. It is written in natural language and organized into short, self-contained sections suitable for chunking and embedding into a vector store (RAG). Use these chunks to help the NL→SQL generator decide which tables and columns to use, how to join data, and which aggregations or filters make sense.
+- Scope: describes three primary application tables (`users1`, `products`, `orders`), their columns, relationships, example questions the data supports, and mapping of common natural-language phrases to SQL constructs.
+
+
+Table: users1
+----------------
+- Purpose: Stores user accounts and identifying information for people who interact with the system (customers, end users).
+- Typical use cases: lookup user contact info, count users, list recent signups, match orders to customers.
+
+Columns and meaning (natural language):
+- `id` (primary key): unique identifier for each user record. Use this to join to other tables (e.g., orders.user_id).
+- `name`: full name of the user (display and reporting). Example value: "Alice Johnson".
+- `email`: email address unique to the user; used for contact and identification. Example value: "alice@example.com".
+- `created_at`: timestamp when the user account was created (ISO-like datetime). Useful for recency filters (e.g., signups last month).
+
+Common example questions supported by `users1`:
+- "Show 5 most recent users"
+- "How many users signed up last month?"
+- "Find the user with email alice@example.com"
+- "List user names and emails"
+
+Notes for NL→SQL mapping:
+- When the user asks about "users", map to `users1` (synonyms: user, users, customers, accounts).
+- For contact or identity attributes, prefer `name` and `email` columns.
+- For recency or date ranges, map to `created_at` and use WHERE filters with `created_at`.
+
+
+Table: products
+-----------------
+- Purpose: Stores product catalog information: product identity, category, pricing and creation metadata.
+- Typical use cases: product lookup, price-based filters, category breakdowns, product listings.
+
+Columns and meaning (natural language):
+- `id` (primary key): unique product identifier.
+- `name`: product name (display name).
+- `category`: high-level product category (example values: Electronics, Clothing, Home).
+- `price`: numeric price for the product (currency unit assumed by business rules).
+- `created_at`: timestamp when the product was added to the catalog.
+
+Common example questions supported by `products`:
+- "List products in Electronics priced under 100"
+- "How many products are in Clothing?"
+- "What are the top 10 most expensive products?"
+- "Show product name and price for recent additions"
+
+Notes for NL→SQL mapping:
+- Map terms like "items", "products", "catalog" to `products`.
+- Price filters should map to `price` with numeric comparisons and possibly `ORDER BY price` for top/bottom queries.
+- Category grouping and aggregation (counts, average price) map naturally to `category` + GROUP BY.
+
+
+Table: orders
+----------------
+- Purpose: Stores transactional order records linking users to purchases and capturing order-level metadata.
+- Typical use cases: link orders to users, compute totals, status filters, time-based reporting.
+
+Columns and meaning (natural language):
+- `id` (primary key): unique order identifier.
+- `user_id` (foreign key → users1.id): the user who placed the order. Use this to join `orders` to `users1` for user attributes.
+- `order_date`: date or datetime when the order was placed.
+- `status`: order lifecycle state (example values: COMPLETED, PENDING, CANCELLED).
+- `total_amount`: numeric total value of the order (useful for sums, averages, and top-order queries).
+
+Common example questions supported by `orders`:
+- "How many orders were placed last month?"
+- "What is the total sales for last quarter?"
+- "Which users have the highest number of orders?"
+- "Show recent orders and their status"
+
+Notes for NL→SQL mapping:
+- Aggregate metrics (COUNT, SUM, AVG) are commonly computed over `orders` using `total_amount` and grouped by `order_date` or `user_id`.
+- Use `user_id` to join to `users1` when questions involve user names or emails.
+- Use `status` for filtering on order lifecycle states.
+
+
+Relationships (how tables connect)
+-----------------------------------
+- Primary relationship: `users1.id` → `orders.user_id` (one-to-many). A user can have multiple orders; each order belongs to one user.
+- `orders` ↔ `products`: if your application records order items in a separate table (not present here), join via that order-items table. For the current schema, per-order product-level detail is not stored; order-level metrics (total_amount) are available.
+
+Practical join guidance for NL→SQL generation:
+- To get user details for orders: JOIN `users1` u ON u.id = orders.user_id.
+- To compute orders per user: GROUP BY u.id (and optionally u.name, u.email) and COUNT(orders.id).
+- For top-N users by order count: use COUNT(orders.id) AS orders_count, ORDER BY orders_count DESC, LIMIT N.
+
+
+Natural-language → SQL construct map (quick reference)
+----------------------------------------------------
+- "How many", "count", "number of": use `COUNT(*)` or `COUNT(column)` (example: COUNT(*) FROM orders).
+- "Total", "sum", "revenue", "sales": use `SUM(total_amount)` on `orders`.
+- "Average", "avg": use `AVG(...)` (example: AVG(total_amount) for average order value).
+- "Top", "highest", "most", "largest": use `ORDER BY <metric> DESC LIMIT N`.
+- "Bottom", "lowest", "least": use `ORDER BY <metric> ASC LIMIT N`.
+- "Group by", "per", "by": use `GROUP BY` on the requested dimension (e.g., GROUP BY category or GROUP BY user_id).
+- "Join", "which user", "whose": implies joining `orders` to `users1` via `orders.user_id = users1.id`.
+- Date expressions ("last month", "this quarter", "between X and Y"): map to WHERE filters on `created_at` (for `users1`/`products`) or `order_date` (for `orders`).
+
+
+Best-practice patterns and examples (natural→SQL templates)
+----------------------------------------------------------
+- Count users who signed up last month
+  SQL hint: SELECT COUNT(*) FROM users1 WHERE created_at >= '<start>' AND created_at < '<end>';
+
+- List 5 most recent users (name + email)
+  SQL hint: SELECT name, email FROM users1 ORDER BY created_at DESC LIMIT 5;
+
+- Which users have the highest number of orders?
+  SQL hint: SELECT u.id, u.name, u.email, COUNT(o.id) AS orders_count
+            FROM users1 u
+            JOIN orders o ON o.user_id = u.id
+            GROUP BY u.id, u.name, u.email
+            ORDER BY orders_count DESC
+            LIMIT 10;
+
+- Total sales last quarter
+  SQL hint: SELECT SUM(total_amount) AS total_sales FROM orders WHERE order_date >= '<start>' AND order_date < '<end>' AND status = 'COMPLETED';
+
+- Products in a category under a price
+  SQL hint: SELECT id, name, price FROM products WHERE category = '<category>' AND price < <value> ORDER BY price ASC;
+
+
+Guidance for responder / LLM
+-----------------------------
+- Prefer explicit column lists over `SELECT *` where possible.
+- If the user asks to "show" or "list" without filters, add a reasonable `LIMIT` to avoid returning huge result sets; if the total result is large, ask a clarification (page, filter, summary).
+- Use `users1` for any question about users, even if the user uses synonyms like "customers".
+- Use joins between `orders` and `users1` to answer questions tying orders to user attributes.
+- Use aggregates (COUNT, SUM, AVG) for counting or summarizing; use GROUP BY when the user requests results "by" a dimension.
+- Do not reference system tables (information_schema, pg_catalog) in generated SQL.
+
+
+Embedding & chunking recommendations
+------------------------------------
+- Break this file into small chunks before embedding; each chunk should be 1–4 short paragraphs or a single table section (for example, one chunk per table plus a chunk for relationships and a chunk for the NL→SQL mapping).
+- Use chunk titles as above (e.g., "Table: users1", "Table: orders", "Relationships", "NL→SQL mapping").
+- Store each chunk's `table` metadata (e.g., table: users1) as payload in the vector store so the retriever can return relevant table metadata quickly.
+
+
+Privacy and display notes
+-------------------------
+- Email addresses and personally identifiable information (PII) should be handled per application privacy rules. When returning user lists, consider whether to mask or hide `email` values unless explicitly requested and permitted.
+
+
+Revision history and owner
+---------------------------
+- Document version: 1.0
+- Maintainer: Data Engineering / Schema Owner
+- Notes: Update this file whenever schema changes or new tables/columns are added. Keep the chunks short and focused to maintain embedding quality.
